@@ -6,6 +6,10 @@
 #   * restart after an update: the updater writes $HERMES_HOME/logs/.restart_webui and
 #     the main loop restarts on seeing it (on bare metal the WebUI process still holds
 #     the old modules after `hermes update`, i.e. "opens but cannot chat")
+#   * RestartPreventExitStatus=78: the official units treat exit code 78 as a permanent
+#     refusal (configuration error) and park the service instead of crash-looping. The
+#     supervisor reproduces that: a child that exits 78 is parked until something
+#     explicitly starts it again (update/restart flag or a container restart).
 # =============================================================================
 set -euo pipefail
 
@@ -20,6 +24,9 @@ log() { echo "[supervisor] $(date '+%F %T') $*"; }
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 GW_PID=""; WEBUI_PID=""; DASH_PID=""
+# RestartPreventExitStatus=78 emulation: a service whose child exited 78 stays parked
+# until an explicit start (restart flag / container restart) clears the flag.
+GW_PARKED=0; WEBUI_PARKED=0; DASH_PARKED=0
 RESTART_FLAG="$LOG_DIR/.restart_webui"
 GW_RESTART_FLAG="$LOG_DIR/.restart_gateway"
 DASH_RESTART_FLAG="$LOG_DIR/.restart_dashboard"
@@ -85,7 +92,8 @@ trap cleanup TERM INT
 
 # ── gateway (equivalent of hermes-gateway.service) ───────────────────────────
 start_gateway() {
-    if [ "${HERMES_API_GW:-1}" != "1" ]; then return 0; fi
+    [ "${HERMES_API_GW:-1}" != "1" ] && return 0
+    GW_PARKED=0
     if port_open "${API_SERVER_PORT:-8642}"; then
         log "gateway :${API_SERVER_PORT:-8642} is already being served"; GW_PID=""; return 0
     fi
@@ -109,6 +117,7 @@ start_gateway() {
 
 # ── WebUI (equivalent of hermes-webui.service) ───────────────────────────────
 start_webui() {
+    WEBUI_PARKED=0
     rm -f "$RESTART_FLAG"
     [ -x "$VENV" ] || { log "ERROR: WebUI python missing: $VENV"; return 0; }
     log "Starting the WebUI ($VENV server.py, port ${HERMES_WEBUI_PORT:-8787})"
@@ -127,6 +136,7 @@ start_webui() {
 # ── Dashboard (optional) ─────────────────────────────────────────────────────
 start_dashboard() {
     [ "${HERMES_DASHBOARD_ON:-0}" = "1" ] || return 0
+    DASH_PARKED=0
     port_open "${HERMES_DASHBOARD_PORT:-9119}" && { DASH_PID=""; return 0; }
     log "Starting the Dashboard :${HERMES_DASHBOARD_PORT:-9119}"
     hermes dashboard --host "${HERMES_DASHBOARD_HOST:-0.0.0.0}" \
@@ -170,20 +180,42 @@ while true; do
         stop_webui; sleep 1; start_webui; continue
     fi
     if [ -n "$WEBUI_PID" ] && ! kill -0 "$WEBUI_PID" 2>/dev/null; then
-        log "WARNING: WebUI process exited, restarting in 5s (Restart=always)"
-        sleep 5; start_webui; continue
+        rc=0; wait "$WEBUI_PID" 2>/dev/null || rc=$?
+        WEBUI_PID=""
+        if [ "$rc" = 78 ]; then
+            WEBUI_PARKED=1
+            log "WebUI exited with 78 (permanent refusal, configuration error) -> parked, RestartPreventExitStatus=78; fix the config and restart the container"
+        else
+            log "WARNING: WebUI process exited rc=$rc, restarting in 5s (Restart=always)"
+            sleep 5; start_webui
+        fi
+        continue
     fi
-    if [ -z "$WEBUI_PID" ]; then sleep 5; start_webui; continue; fi
+    if [ -z "$WEBUI_PID" ] && [ "$WEBUI_PARKED" = 0 ]; then sleep 5; start_webui; continue; fi
     if [ "$WEBUI_READY_LOGGED" = "0" ] && port_open "${HERMES_WEBUI_PORT:-8787}"; then
         log "WebUI :${HERMES_WEBUI_PORT:-8787} is ready"; WEBUI_READY_LOGGED=1
     fi
     if [ "${HERMES_API_GW:-1}" = "1" ] && [ -n "$GW_PID" ] && ! kill -0 "$GW_PID" 2>/dev/null; then
-        log "WARNING: gateway process exited, restarting in 5s (Restart=always)"
-        sleep 5; start_gateway
+        rc=0; wait "$GW_PID" 2>/dev/null || rc=$?
+        GW_PID=""
+        if [ "$rc" = 78 ]; then
+            GW_PARKED=1
+            log "gateway exited with 78 (permanent refusal, configuration error) -> parked, RestartPreventExitStatus=78; fix the config and restart the container"
+        else
+            log "WARNING: gateway process exited rc=$rc, restarting in 5s (Restart=always)"
+            sleep 5; start_gateway
+        fi
     fi
     if [ "${HERMES_DASHBOARD_ON:-0}" = "1" ] && [ -n "$DASH_PID" ] && ! kill -0 "$DASH_PID" 2>/dev/null; then
-        log "WARNING: Dashboard process exited, restarting in 5s"
-        sleep 5; start_dashboard
+        rc=0; wait "$DASH_PID" 2>/dev/null || rc=$?
+        DASH_PID=""
+        if [ "$rc" = 78 ]; then
+            DASH_PARKED=1
+            log "Dashboard exited with 78 (permanent refusal, configuration error) -> parked, RestartPreventExitStatus=78; fix the config and restart the container"
+        else
+            log "WARNING: Dashboard process exited rc=$rc, restarting in 5s"
+            sleep 5; start_dashboard
+        fi
     fi
     sleep 2
 done

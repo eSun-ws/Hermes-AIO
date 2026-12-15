@@ -24,8 +24,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # System dependencies: what the official installer needs (git/curl/xz/tar), what
 # compiling source packages such as python-olm needs (build-essential + libolm-dev),
-# and runtime troubleshooting tools. Python ecosystems and node are deliberately NOT
-# installed here -- the official installer bootstraps them into
+# and runtime troubleshooting tools. libxi6 is the runtime library (libXi.so.6) of
+# cua-driver (Computer Use), which current hermes releases install -- the bare-metal
+# installer carries it in its base package list too. Python ecosystems and node are
+# deliberately NOT installed here -- the official installer bootstraps them into
 # /app/hermes-agent/tools on first boot.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -33,7 +35,7 @@ RUN apt-get update \
         xz-utils gzip bzip2 tar unzip zip rsync \
         build-essential pkg-config cmake \
         python3 python3-venv python3-pip \
-        libolm-dev libatomic1 \
+        libolm-dev libatomic1 libxi6 \
         ffmpeg procps jq less tzdata openssl \
     && rm -rf /var/lib/apt/lists/*
 
